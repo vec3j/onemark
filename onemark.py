@@ -16,6 +16,13 @@ onemark —— 把 Markdown 变成 OneNote 能认的富文本，直接塞进剪�
   头部算错 = OneNote 收到一片空白，这是绝大多数同类脚本失败的地方。
 """
 
+import sys
+
+if sys.platform != "win32":
+    raise SystemExit(
+        "onemark 依赖 Windows 剪贴板格式 CF_HTML，只能在 Windows 上运行。"
+    )
+
 import argparse
 import ctypes
 import ctypes.wintypes as wt
@@ -23,8 +30,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
-import tempfile
 
 # --------------------------------------------------------------------------
 # 1. 剪贴板底层：直接用 Win32 API，不依赖 pywin32 / 不依赖 STA
