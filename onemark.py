@@ -1,0 +1,398 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+onemark —— 把 Markdown 变成 OneNote 能认的富文本，直接塞进剪贴板。
+
+用法:
+    python onemark.py                读剪贴板里的 md  -> 写回剪贴板(富文本)
+    python onemark.py note.md        读文件
+    python onemark.py - --out a.html 读 stdin，只导出 html 不碰剪贴板
+    python onemark.py note.md --open 顺便用浏览器预览生成的 html
+
+设计要点(详见 README.md):
+  OneNote 的富文本入口只有剪贴板，且它只认 Windows 原生 "HTML Format"
+  (CF_HTML) 这个数据格式。CF_HTML 不是普通 HTML 文本 —— 它要求一个
+  带字节偏移量的头部，并且偏移量按 UTF-8 字节算(中文一个字 3 字节)。
+  头部算错 = OneNote 收到一片空白，这是绝大多数同类脚本失败的地方。
+"""
+
+import argparse
+import ctypes
+import ctypes.wintypes as wt
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+# --------------------------------------------------------------------------
+# 1. 剪贴板底层：直接用 Win32 API，不依赖 pywin32 / 不依赖 STA
+# --------------------------------------------------------------------------
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+user32.OpenClipboard.argtypes = [wt.HWND]
+user32.OpenClipboard.restype = wt.BOOL
+user32.CloseClipboard.restype = wt.BOOL
+user32.EmptyClipboard.restype = wt.BOOL
+user32.GetClipboardData.argtypes = [wt.UINT]
+user32.GetClipboardData.restype = wt.HANDLE
+user32.SetClipboardData.argtypes = [wt.UINT, wt.HANDLE]
+user32.SetClipboardData.restype = wt.HANDLE
+user32.RegisterClipboardFormatW.argtypes = [wt.LPCWSTR]
+user32.RegisterClipboardFormatW.restype = wt.UINT
+
+kernel32.GlobalAlloc.argtypes = [wt.UINT, ctypes.c_size_t]
+kernel32.GlobalAlloc.restype = wt.HGLOBAL
+kernel32.GlobalLock.argtypes = [wt.HGLOBAL]
+kernel32.GlobalLock.restype = ctypes.c_void_p
+kernel32.GlobalUnlock.argtypes = [wt.HGLOBAL]
+kernel32.GlobalUnlock.restype = wt.BOOL
+kernel32.GlobalSize.argtypes = [wt.HGLOBAL]
+kernel32.GlobalSize.restype = ctypes.c_size_t
+
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+
+
+def _alloc_global(data: bytes):
+    """把 bytes 放进一块可交给系统的 HGLOBAL。"""
+    h = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data) + 1)
+    if not h:
+        raise OSError("GlobalAlloc failed")
+    p = kernel32.GlobalLock(h)
+    if not p:
+        raise OSError("GlobalLock failed")
+    ctypes.memmove(p, data, len(data))
+    ctypes.memset(p + len(data), 0, 1)
+    kernel32.GlobalUnlock(h)
+    return h
+
+
+def read_clipboard_text() -> str:
+    """读剪贴板纯文本(CF_UNICODETEXT)。"""
+    if not user32.OpenClipboard(None):
+        raise OSError("打不开剪贴板(是否被别的程序占用?)")
+    try:
+        h = user32.GetClipboardData(CF_UNICODETEXT)
+        if not h:
+            return ""
+        p = kernel32.GlobalLock(h)
+        if not p:
+            return ""
+        try:
+            return ctypes.wstring_at(p)
+        finally:
+            kernel32.GlobalUnlock(h)
+    finally:
+        user32.CloseClipboard()
+
+
+def write_clipboard(html: str, plain: str) -> None:
+    """同时写入 HTML Format 和纯文本，OneNote 取前者，记事本取后者。"""
+    fmt_html = user32.RegisterClipboardFormatW("HTML Format")
+    if not fmt_html:
+        raise OSError("注册 HTML Format 失败")
+
+    if not user32.OpenClipboard(None):
+        raise OSError("打不开剪贴板(是否被别的程序占用?)")
+    try:
+        user32.EmptyClipboard()
+        # 顺序有讲究：先放富文本，再放纯文本，纯文本作为回退
+        h1 = _alloc_global(html.encode("utf-8"))
+        if not user32.SetClipboardData(fmt_html, h1):
+            raise OSError("写入 HTML Format 失败")
+        h2 = _alloc_global(plain.encode("utf-16-le") + b"\x00\x00")
+        if not user32.SetClipboardData(CF_UNICODETEXT, h2):
+            raise OSError("写入纯文本失败")
+    finally:
+        user32.CloseClipboard()
+
+
+# --------------------------------------------------------------------------
+# 2. CF_HTML 头部构造 —— 全流程最容易翻车的地方
+# --------------------------------------------------------------------------
+CF_HTML_HEADER = (
+    "Version:0.9\r\n"
+    "StartHTML:{:010d}\r\n"
+    "EndHTML:{:010d}\r\n"
+    "StartFragment:{:010d}\r\n"
+    "EndFragment:{:010d}\r\n"
+)
+
+DOC_PREFIX = (
+    '<html>\r\n<head>\r\n<meta http-equiv="Content-Type" '
+    'content="text/html; charset=utf-8">\r\n</head>\r\n<body>\r\n'
+    "<!--StartFragment-->"
+)
+DOC_SUFFIX = "<!--EndFragment-->\r\n</body>\r\n</html>"
+
+
+def build_cf_html(fragment: str) -> str:
+    """把 body 片段包成符合 CF_HTML 规范的字符串。
+
+    偏移量全部按 UTF-8 字节计。头部占位符宽度固定(10 位十进制)，
+    所以可以先算头部长度，再回填真实值，不需要迭代。
+    """
+    header_len = len(CF_HTML_HEADER.format(0, 0, 0, 0).encode("utf-8"))
+    prefix_b = DOC_PREFIX.encode("utf-8")
+    frag_b = fragment.encode("utf-8")
+    suffix_b = DOC_SUFFIX.encode("utf-8")
+
+    start_html = header_len
+    start_frag = header_len + len(prefix_b)
+    end_frag = start_frag + len(frag_b)
+    end_html = end_frag + len(suffix_b)
+
+    header = CF_HTML_HEADER.format(start_html, end_html, start_frag, end_frag)
+    return (
+        header
+        + DOC_PREFIX
+        + fragment
+        + DOC_SUFFIX
+    )
+
+
+# --------------------------------------------------------------------------
+# 3. Markdown -> HTML
+# --------------------------------------------------------------------------
+PANDOC_INPUT = (
+    "markdown"
+    "+pipe_tables+task_lists+tex_math_dollars+definition_lists"
+    "+footnotes+strikeout+autolink_bare_uris+smart"
+)
+
+
+def find_pandoc() -> str:
+    p = shutil.which("pandoc")
+    if p:
+        return p
+    for c in (
+        os.path.expanduser(r"~\anaconda3\Scripts\pandoc.exe"),
+        r"C:\Program Files\Pandoc\pandoc.exe",
+    ):
+        if os.path.isfile(c):
+            return c
+    return ""
+
+
+def md_to_html_fragment(md: str) -> str:
+    pandoc = find_pandoc()
+    if pandoc:
+        cmd = [
+            pandoc, "-f", PANDOC_INPUT, "-t", "html5",
+            "--wrap=none", "--no-highlight",
+        ]
+        try:
+            r = subprocess.run(
+                cmd, input=md.encode("utf-8"),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
+            )
+            if r.returncode == 0:
+                return r.stdout.decode("utf-8", "replace")
+            raise RuntimeError(r.stderr.decode("utf-8", "replace")[:400])
+        except FileNotFoundError:
+            pass
+    # 回退：python-markdown
+    try:
+        import markdown as mdlib
+        return mdlib.markdown(md, extensions=["tables", "fenced_code", "sane_lists"])
+    except Exception as e:
+        raise SystemExit("转换失败：既没有 pandoc，python-markdown 也不可用 (%s)" % e)
+
+
+# --------------------------------------------------------------------------
+# 4. 样式注入 —— OneNote 只认 inline style，且只认其中一小部分
+# --------------------------------------------------------------------------
+FONT = "font-family:'Microsoft YaHei UI','Segoe UI',sans-serif;"
+MONO = "font-family:Consolas,'Courier New',monospace;"
+
+STYLES = {
+    "body": FONT + "font-size:14px;line-height:1.65;color:#1a1a1a;",
+    "code": MONO + "font-size:12px;background-color:#f1f3f4;color:#b4261a;"
+            "padding:1px 4px;border-radius:2px;",
+    "pre": MONO + "font-size:12px;line-height:1.5;background-color:#f6f8fa;"
+           "border:1px solid #d0d7de;padding:8px 10px;white-space:pre-wrap;",
+    "blockquote": "border-left:3px solid #c8ccd0;margin:6px 0;padding:2px 0 2px 12px;"
+                  "color:#555;",
+    "table": "border-collapse:collapse;margin:8px 0;",
+    "th": "border:1px solid #b8bcc0;padding:5px 10px;background-color:#eef1f4;"
+          "font-weight:bold;text-align:left;",
+    "td": "border:1px solid #b8bcc0;padding:5px 10px;",
+    "hr": "border:none;border-top:1px solid #d0d7de;",
+    "img": "max-width:100%;",
+}
+
+# 注意：h1~h6 故意不加 font-size。OneNote 靠标签本身映射成大纲标题，
+# 一旦被 inline 字号覆盖，就变成"大号正文"，大纲层级丢失。
+
+
+def _style_tag(tag, style):
+    if not style:
+        return
+    old = tag.get("style", "")
+    tag["style"] = (old + ";" if old else "") + style
+
+
+def enrich_html(fragment: str, base_dir: str = "") -> str:
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup("<div id='__root__'>" + fragment + "</div>", "lxml")
+    root = soup.find("div", id="__root__")
+
+    _style_tag(root, STYLES["body"])
+
+    for el in root.find_all("code"):
+        if el.parent and el.parent.name == "pre":
+            continue
+        _style_tag(el, STYLES["code"])
+    for el in root.find_all("pre"):
+        _style_tag(el, STYLES["pre"])
+        inner = el.find("code")
+        if inner:
+            inner["style"] = STYLES["pre"]
+    for el in root.find_all("blockquote"):
+        _style_tag(el, STYLES["blockquote"])
+
+    for el in root.find_all("table"):
+        el["border"] = "1"
+        el["cellspacing"] = "0"
+        el["cellpadding"] = "0"
+        _style_tag(el, STYLES["table"])
+    for el in root.find_all("th"):
+        _style_tag(el, STYLES["th"])
+    for el in root.find_all("td"):
+        _style_tag(el, STYLES["td"])
+    for el in root.find_all("hr"):
+        _style_tag(el, STYLES["hr"])
+
+    # 图片：相对路径 -> 绝对 file:/// URI，OneNote 才有机会读到
+    for img in root.find_all("img"):
+        src = img.get("src", "")
+        if src.startswith("data:"):
+            continue
+        if re.match(r"^[a-zA-Z]+://", src):
+            continue
+        p = src
+        if base_dir and not os.path.isabs(p):
+            p = os.path.join(base_dir, p)
+        p = os.path.abspath(p).replace("\\", "/")
+        if os.path.isfile(p):
+            img["src"] = "file:///" + p
+        _style_tag(img, STYLES["img"])
+
+    # 数学公式：pandoc 没渲染时保留 $...$ 原文，用等宽字体标出来
+    html = root.decode_contents()
+    html = re.sub(
+        r"\$\$(.+?)\$\$",
+        lambda m: '<code style="%s">%s</code>' % (STYLES["code"], m.group(1).strip()),
+        html, flags=re.S,
+    )
+    html = re.sub(
+        r"(?<!\$)\$([^$\n]{1,200}?)\$(?!\$)",
+        lambda m: '<code style="%s">%s</code>' % (STYLES["code"], m.group(1)),
+        html,
+    )
+    return html
+
+
+def md_to_plain(md: str) -> str:
+    """给纯文本回退用：去掉 markdown 标记，保留可读内容。"""
+    t = md
+    t = re.sub(r"```.*?```", "", t, flags=re.S)
+    t = re.sub(r"^#{1,6}\s*", "", t, flags=re.M)
+    t = re.sub(r"(\*\*|__)(.*?)\1", r"\2", t)
+    t = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"\1", t)
+    t = re.sub(r"`([^`]*)`", r"\1", t)
+    t = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", t)
+    t = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", t)
+    return t.strip()
+
+
+# --------------------------------------------------------------------------
+# 5. CLI
+# --------------------------------------------------------------------------
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="onemark",
+        description="Markdown -> OneNote 富文本(经剪贴板)",
+    )
+    ap.add_argument("input", nargs="?", help="md 文件路径；留空则读剪贴板；'-' 读 stdin")
+    ap.add_argument("--out", help="把生成的完整 HTML 存到文件，同时仍写剪贴板")
+    ap.add_argument("--open", action="store_true", help="用默认浏览器打开生成的 HTML 预览")
+    ap.add_argument("--plain", action="store_true", help="只写纯文本，不写富文本(调试用)")
+    args = ap.parse_args(argv)
+
+    base_dir = ""
+    if args.input and args.input != "-":
+        if not os.path.isfile(args.input):
+            print("找不到文件: %s" % args.input, file=sys.stderr)
+            return 2
+        with open(args.input, "r", encoding="utf-8") as f:
+            md = f.read()
+        base_dir = os.path.dirname(os.path.abspath(args.input))
+        src_desc = args.input
+    elif args.input == "-":
+        md = sys.stdin.read()
+        src_desc = "<stdin>"
+    else:
+        md = read_clipboard_text()
+        src_desc = "<clipboard>"
+
+    if not md.strip():
+        print("输入是空的。先把 Markdown 文本复制到剪贴板，或指定 md 文件。", file=sys.stderr)
+        return 1
+
+    frag = md_to_html_fragment(md)
+    frag = enrich_html(frag, base_dir)
+    cf = build_cf_html(frag)
+
+    if args.out:
+        doc = (
+            '<!DOCTYPE html>\n<html>\n<head>\n<meta charset="utf-8">\n'
+            "<title>onemark</title>\n</head>\n<body>\n" + frag + "\n</body>\n</html>\n"
+        )
+        with open(args.out, "w", encoding="utf-8") as f:
+            f.write(doc)
+        print("HTML 已保存: %s" % os.path.abspath(args.out))
+        if args.open:
+            os.startfile(os.path.abspath(args.out))
+
+    if args.input == "-" and not args.out:
+        # stdin 模式下没有 out 就没意义，直接输出到 stdout
+        sys.stdout.write(frag)
+        return 0
+
+    if args.plain:
+        write_clipboard_plain = md_to_plain(md)
+        if not user32.OpenClipboard(None):
+            print("打不开剪贴板", file=sys.stderr)
+            return 3
+        try:
+            user32.EmptyClipboard()
+            h = _alloc_global(write_clipboard_plain.encode("utf-16-le") + b"\x00\x00")
+            user32.SetClipboardData(CF_UNICODETEXT, h)
+        finally:
+            user32.CloseClipboard()
+        print("已写入纯文本。")
+        return 0
+
+    write_clipboard(cf, md_to_plain(md))
+    n_char = len(md)
+    print("源: %s  (%d 字符)" % (src_desc, n_char))
+    print("已写入剪贴板(富文本 + 纯文本回退)。")
+    print("现在切到 OneNote，Ctrl+V 粘贴。")
+    return 0
+
+
+if __name__ == "__main__":
+    # --hold 由 bat 注入：脚本结束后把窗口留住几秒，否则双击时黑窗一闪就没了
+    _argv = sys.argv[1:]
+    _hold = "--hold" in _argv
+    _argv = [a for a in _argv if a != "--hold"]
+    _rc = main(_argv)
+    if _hold:
+        import time
+        time.sleep(3 if _rc == 0 else 12)
+    sys.exit(_rc)
