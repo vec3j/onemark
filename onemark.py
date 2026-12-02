@@ -243,6 +243,11 @@ def _style_tag(tag, style):
 def enrich_html(fragment: str, base_dir: str = "") -> str:
     from bs4 import BeautifulSoup
 
+    # pandoc 在 Windows 上输出 CRLF。lxml 解析时会把 "\r\n" 里的 \r 当普通字符
+    # 留着，序列化时又把 \n 补成 \r\n，结果是 "\r\r\n" —— 在 OneNote 里代码块
+    # 每行之间都会多一个空行。先归一化成 \n，序列化后就是干净的单个换行。
+    fragment = fragment.replace("\r\n", "\n").replace("\r", "\n")
+
     soup = BeautifulSoup("<div id='__root__'>" + fragment + "</div>", "lxml")
     root = soup.find("div", id="__root__")
 
@@ -287,19 +292,16 @@ def enrich_html(fragment: str, base_dir: str = "") -> str:
             img["src"] = "file:///" + p
         _style_tag(img, STYLES["img"])
 
-    # 数学公式：pandoc 没渲染时保留 $...$ 原文，用等宽字体标出来
-    html = root.decode_contents()
-    html = re.sub(
-        r"\$\$(.+?)\$\$",
-        lambda m: '<code style="%s">%s</code>' % (STYLES["code"], m.group(1).strip()),
-        html, flags=re.S,
-    )
-    html = re.sub(
-        r"(?<!\$)\$([^$\n]{1,200}?)\$(?!\$)",
-        lambda m: '<code style="%s">%s</code>' % (STYLES["code"], m.group(1)),
-        html,
-    )
-    return html
+    # 这里刻意不对 $ 做任何替换。
+    #
+    # 曾经的写法是在整个 HTML 字符串上跑 re.sub，把 $...$ 包成 <code>。
+    # 两个致命后果：
+    #   1. 正则在已渲染的 HTML 上跑，会连 <pre><code> 里的 shell 变量
+    #      （$1、${PATH:-}）一起匹配，把 $ 吞掉；
+    #   2. 相邻的 $ 会两两配对，把跨越句子的正文错位包成 <code>。
+    # 合法公式 pandoc 已经转成 <span class="math">，根本不需要兜底。
+    # 若将来真要做，必须在文本节点层面处理，并跳过 pre / code。
+    return root.decode_contents()
 
 
 def md_to_plain(md: str) -> str:

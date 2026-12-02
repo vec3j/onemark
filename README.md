@@ -132,7 +132,7 @@ EndFragment:0000003014
 | 有序 / 无序 / 嵌套列表 | ✅ | |
 | 链接 | ✅ 可点击 | |
 | 行内代码 | ✅ 等宽 + 浅底 | |
-| 代码块 | ⚠️ 等宽字体保留，背景色可能丢 | OneNote 对 `<pre>` 背景支持不稳定 |
+| 代码块 | ✅ 等宽字体与内容原样保留，背景色可能丢 | `$`、`${VAR}` 等字符不做任何替换，shell 代码不会被破坏 |
 | 代码语法高亮 | ❌ 无 | OneNote 不认 CSS class，需要逐 token 内联颜色 |
 | 数学公式 | ⚠️ 降级为斜体 + 上下标的可读文本 | OneNote 不认 MathML / KaTeX |
 | 本地图片 | ⚠️ 转成 `file:///` 引用，加载行为不稳定 | 未做广泛验证 |
@@ -151,6 +151,16 @@ EndFragment:0000003014
 ---
 
 ## 验证它有没有真的写对
+
+先跑纯转换自检，不碰剪贴板，几秒钟：
+
+```bash
+python _selftest.py
+```
+
+它检查：`$` 与 shell 变量是否原样保留、换行有没有膨胀、表格和标题结构、CF_HTML 偏移是否对齐。
+
+再校验剪贴板里的真实数据：
 
 ```bash
 python _verify_cfhtml.py
@@ -188,6 +198,10 @@ type draft.md | clip
 
 改成直接传文件：`python onemark.py draft.md`，或者用 PowerShell 的 `Set-Clipboard -Value (Get-Content -Raw -Encoding UTF8 draft.md)`。
 
+**代码里的 `$1`、`${PATH:-}` 会被当成公式吃掉吗**
+
+不会。早期版本在生成好的 HTML 上跑正则，把 `$...$` 兜底包成 `<code>`，结果连 `<pre>` 里的 shell 变量一起匹配，`$` 被吞、正文还会被错位包成代码块。现在这段逻辑已删除 —— 合法公式 pandoc 本来就会转成 `<span class="math">`，不需要兜底。`_selftest.py` 里专门锁了这条。
+
 **连续跑两次会降级**
 
 第一次跑完剪贴板已经是富文本；不粘贴又跑一次，读到的是降级后的纯文本，再转格式更少。**每次都重新复制源 Markdown。**
@@ -210,6 +224,8 @@ type draft.md | clip
 | `onemark.bat` | Windows 双击入口，纯 ASCII + CRLF |
 | `_verify_cfhtml.py` | 剪贴板格式校验器 |
 | `_sample.md` | 覆盖各元素的测试样例 |
+| `_test_dollar.md` | 含 `$` / shell 变量的回归样例 |
+| `_selftest.py` | 回归自检，不碰剪贴板 |
 | `sample_output.html` | 转换结果示例，可直接浏览器打开看 |
 
 ---

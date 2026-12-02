@@ -1,0 +1,96 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+回归自检：只验证转换结果，不碰剪贴板。
+
+    python _selftest.py
+
+覆盖两类曾经踩过的坑：
+  1. 正文里的 $ 被当成公式吞掉（并错位包成 <code>）
+  2. CRLF 经 lxml 变成 \\r\\r\\n，代码块每行之间多空行
+"""
+
+import io
+import os
+import re
+import sys
+
+from onemark import md_to_html_fragment, enrich_html, build_cf_html
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_ok = True
+
+
+def check(name, cond, detail=""):
+    global _ok
+    if cond:
+        print("  PASS   " + name)
+    else:
+        _ok = False
+        print("  FAIL   " + name + (("   [" + detail + "]") if detail else ""))
+
+
+def convert(fname):
+    md = io.open(os.path.join(HERE, fname), encoding="utf-8").read()
+    return md, enrich_html(md_to_html_fragment(md), HERE)
+
+
+def check_cfhtml(fragment):
+    raw = build_cf_html(fragment).encode("utf-8")
+
+    def off(name):
+        m = re.search(name.encode() + rb":(\d+)", raw[:400])
+        return int(m.group(1)) if m else None
+
+    sf, ef = off("StartFragment"), off("EndFragment")
+    if sf is None or ef is None:
+        return False, "头部缺字段"
+    if raw[sf - 20:sf] != b"<!--StartFragment-->":
+        return False, "StartFragment 错位"
+    if raw[ef:ef + 18] != b"<!--EndFragment-->":
+        return False, "EndFragment 错位"
+    try:
+        raw[sf:ef].decode("utf-8")
+    except UnicodeDecodeError:
+        return False, "片段不是合法 UTF-8"
+    return True, ""
+
+
+def main():
+    print("[1] $ 与 shell 变量必须原样保留")
+    md, html = convert("_test_dollar.md")
+    pre = re.search(r"<pre.*?</pre>", html, re.S)
+    pre = pre.group(0) if pre else ""
+    src_block = md.split("```bash")[1].split("```")[0]
+    check("代码块内 $ 数量一致", src_block.count("$") == pre.count("$"),
+          "%d vs %d" % (src_block.count("$"), pre.count("$")))
+    check("代码块内 ${PATH:-} 完整", "${PATH:-}" in pre)
+    check("代码块内 $1 完整", "$1" in pre)
+    check("裸文本 $5 未被当公式", "$5" in html)
+    check("裸文本单独的 $ 保留", "结尾还有一个单独的 $" in html)
+    check("正文没有被误包成 <code>",
+          "价格是 <code" not in html)
+
+    print("[2] 换行符不应膨胀")
+    check("无 \\r\\r\\n", "\r\r" not in html)
+    check("代码块内无连续空行", "\n\n" not in pre)
+
+    print("[3] 结构元素")
+    md2, html2 = convert("_sample.md")
+    check("表格有 border 属性", 'border="1"' in html2)
+    check("表头有 inline 样式", "<th style=" in html2)
+    check("标题未被 font-size 覆盖",
+          not re.search(r"<h[1-6][^>]*font-size", html2))
+    check("行内代码有样式", "<code style=" in html2)
+
+    print("[4] CF_HTML 头部")
+    good, why = check_cfhtml(html2)
+    check("偏移量按 UTF-8 字节对齐", good, why)
+
+    print()
+    print("结果：" + ("全部通过" if _ok else "有失败项"))
+    return 0 if _ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
