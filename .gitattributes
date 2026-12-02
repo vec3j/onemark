@@ -1,0 +1,6 @@
+# .bat 必须保持 CRLF，cmd.exe 不认 LF
+*.bat -text
+# 其余按 LF 存储
+*.py text eol=lf
+*.md text eol=lf
+*.html text eol=lf
