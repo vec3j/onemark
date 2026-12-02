@@ -165,8 +165,40 @@ def build_cf_html(fragment: str) -> str:
 PANDOC_INPUT = (
     "markdown"
     "+pipe_tables+task_lists+tex_math_dollars+definition_lists"
-    "+footnotes+strikeout+autolink_bare_uris+smart"
+    "+footnotes+strikeout+autolink_bare_uris"
+    # 不加 smart：它会把 " 变成弯引号 “ ”，把 -- 变成 en-dash。
+    # 对正文没好处，对代码是纯破坏。
 )
+
+
+_CODE_HINTS = re.compile(
+    r"(\$\{?\w|\$\(|;;\s*$|\b(?:esac|fi|done|then|do)\b"
+    r"|\b[a-zA-Z_]\w*\s*\(\)\s*\{|<<<|\|\||&&)",
+    re.M,
+)
+
+
+def looks_like_bare_code(md: str) -> bool:
+    """粗判这段文字是不是"没加围栏的代码"。
+
+    只看代码特征行的占比，宁可漏报也不误报 —— 误判会把正常笔记整体包成代码块。
+    """
+    if re.search(r"^\s*(```|~~~)", md, re.M):
+        return False
+    lines = [l for l in md.splitlines() if l.strip()]
+    if len(lines) < 3:
+        return False
+    hits = sum(1 for l in lines if _CODE_HINTS.search(l))
+    return hits >= 2 and hits / len(lines) >= 0.4
+
+
+def warn_bare_code() -> None:
+    print(
+        "[警告] 输入看起来是代码，但没有围栏。\n"
+        "       Markdown 会把它当正文：$ 被当公式吃掉、* 变成斜体、换行被合并。\n"
+        "       请用 ``` 包裹，或加 --code 参数。",
+        file=sys.stderr,
+    )
 
 
 def find_pandoc() -> str:
@@ -328,6 +360,8 @@ def main(argv=None):
     ap.add_argument("input", nargs="?", help="md 文件路径；留空则读剪贴板；'-' 读 stdin")
     ap.add_argument("--out", help="把生成的完整 HTML 存到文件，同时仍写剪贴板")
     ap.add_argument("--open", action="store_true", help="用默认浏览器打开生成的 HTML 预览")
+    ap.add_argument("--code", action="store_true",
+                    help="把整段输入当作代码块处理(用于没有围栏的代码)")
     ap.add_argument("--plain", action="store_true", help="只写纯文本，不写富文本(调试用)")
     args = ap.parse_args(argv)
 
@@ -351,6 +385,13 @@ def main(argv=None):
         print("输入是空的。先把 Markdown 文本复制到剪贴板，或指定 md 文件。", file=sys.stderr)
         return 1
 
+    # 纯文本回退必须用原始输入：--code 会给整段套围栏，而 md_to_plain 会把围栏块整段删掉
+    raw_md = md
+    if args.code:
+        md = "```\n" + md.strip("\n") + "\n```\n"
+    elif looks_like_bare_code(md):
+        warn_bare_code()
+
     frag = md_to_html_fragment(md)
     frag = enrich_html(frag, base_dir)
     cf = build_cf_html(frag)
@@ -372,7 +413,7 @@ def main(argv=None):
         return 0
 
     if args.plain:
-        write_clipboard_plain = md_to_plain(md)
+        write_clipboard_plain = md_to_plain(raw_md)
         if not user32.OpenClipboard(None):
             print("打不开剪贴板", file=sys.stderr)
             return 3
@@ -385,7 +426,7 @@ def main(argv=None):
         print("已写入纯文本。")
         return 0
 
-    write_clipboard(cf, md_to_plain(md))
+    write_clipboard(cf, md_to_plain(raw_md))
     n_char = len(md)
     print("源: %s  (%d 字符)" % (src_desc, n_char))
     print("已写入剪贴板(富文本 + 纯文本回退)。")

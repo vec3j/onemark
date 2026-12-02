@@ -15,7 +15,12 @@ import os
 import re
 import sys
 
-from onemark import md_to_html_fragment, enrich_html, build_cf_html
+from onemark import (
+    md_to_html_fragment,
+    enrich_html,
+    build_cf_html,
+    looks_like_bare_code,
+)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _ok = True
@@ -83,7 +88,18 @@ def main():
           not re.search(r"<h[1-6][^>]*font-size", html2))
     check("行内代码有样式", "<code style=" in html2)
 
-    print("[4] CF_HTML 头部")
+    print("[4] --code 模式：无围栏的代码")
+    md_raw = io.open(os.path.join(HERE, "_test_bare_code.md"), encoding="utf-8").read()
+    wrapped = "```\n" + md_raw.strip("\n") + "\n```\n"
+    html_code = enrich_html(md_to_html_fragment(wrapped), HERE)
+    check("$ 全部保留", html_code.count("$") == md_raw.count("$"),
+          "%d vs %d" % (html_code.count("$"), md_raw.count("$")))
+    check("无中文弯引号", "\u201c" not in html_code and "\u201d" not in html_code)
+    check("无 <em> 误判", "<em>" not in html_code)
+    check("能识别裸代码", looks_like_bare_code(md_raw))
+    check("普通文档不误判", not looks_like_bare_code(md2))
+
+    print("[5] CF_HTML 头部")
     good, why = check_cfhtml(html2)
     check("偏移量按 UTF-8 字节对齐", good, why)
 

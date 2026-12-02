@@ -79,6 +79,7 @@ python onemark.py path/to/draft.md --out out.html --open
 | 无参数 | 读剪贴板 |
 | `xxx.md` | 读文件 |
 | `-` | 读 stdin |
+| `--code` | 把整段输入当作代码块（贴的是无围栏代码时用这个） |
 | `--out out.html` | 导出完整 HTML（同时仍写剪贴板） |
 | `--open` | 用浏览器打开导出的 HTML |
 | `--plain` | 只写纯文本，不写富文本（排障用） |
@@ -198,9 +199,23 @@ type draft.md | clip
 
 改成直接传文件：`python onemark.py draft.md`，或者用 PowerShell 的 `Set-Clipboard -Value (Get-Content -Raw -Encoding UTF8 draft.md)`。
 
-**代码里的 `$1`、`${PATH:-}` 会被当成公式吃掉吗**
+**代码粘进去以后 `$` 没了、引号变弯、`*` 也不见了**
 
-不会。早期版本在生成好的 HTML 上跑正则，把 `$...$` 兜底包成 `<code>`，结果连 `<pre>` 里的 shell 变量一起匹配，`$` 被吞、正文还会被错位包成代码块。现在这段逻辑已删除 —— 合法公式 pandoc 本来就会转成 `<span class="math">`，不需要兜底。`_selftest.py` 里专门锁了这条。
+分两种情况：
+
+- **代码用 ``` 围栏包着** → 不会。围栏内部不做任何 Markdown 解析。
+- **代码是裸贴的（没有围栏）** → 会。Markdown 把它当正文处理，四件事同时发生：
+  `$...$` 被当公式吃掉 `$`、`"` 变成 `“ ”`、`*...*` 变成斜体、所有换行被合并成一段。
+
+解决办法是给围栏，或者告诉脚本这段是代码：
+
+```bash
+python onemark.py script.sh --code
+```
+
+脚本检测到"像代码但没围栏"时会在 stderr 打一条警告，不会擅自改变输出。
+
+（早期版本还有一个额外 bug：在已生成的 HTML 上跑正则兜底公式，连围栏内的 `$` 也一起吞掉。那段逻辑已删除，`_selftest.py` 里锁了这条。）
 
 **连续跑两次会降级**
 
@@ -225,6 +240,7 @@ type draft.md | clip
 | `_verify_cfhtml.py` | 剪贴板格式校验器 |
 | `_sample.md` | 覆盖各元素的测试样例 |
 | `_test_dollar.md` | 含 `$` / shell 变量的回归样例 |
+| `_test_bare_code.md` | 无围栏的 shell 代码，测 `--code` |
 | `_selftest.py` | 回归自检，不碰剪贴板 |
 | `sample_output.html` | 转换结果示例，可直接浏览器打开看 |
 
