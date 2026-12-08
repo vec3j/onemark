@@ -80,6 +80,7 @@ python onemark.py path/to/draft.md --out out.html --open
 | `xxx.md` | 读文件 |
 | `-` | 读 stdin |
 | `--code` | 把整段输入当作代码块（贴的是无围栏代码时用这个） |
+| `--no-math` | 不渲染公式，保留 LaTeX 原文 |
 | `--out out.html` | 导出完整 HTML（同时仍写剪贴板） |
 | `--open` | 用浏览器打开导出的 HTML |
 | `--plain` | 只写纯文本，不写富文本（排障用） |
@@ -123,6 +124,23 @@ EndFragment:0000003014
 
 ---
 
+## 数学公式
+
+行内 `$...$`、`\(...\)`，块级 `$$...$$`、`\[...\]`，默认都会渲染成图片嵌入笔记。
+
+| 写法 | 类型 |
+|---|---|
+| `$E=mc^2$` | 行内，随文字走 |
+| `\(E=mc^2\)` | 行内 |
+| `$$E=mc^2$$` | 块级，居中 |
+| `\[E=mc^2\]` | 块级，居中 |
+
+渲染用 matplotlib 的 mathtext，**不需要装 LaTeX**。`\frac`、`\int`、`\sum`、`\sqrt`、`\text{}`、希腊字母、上下标都支持；220 dpi 渲染、透明背景，显示时按 96/220 折算尺寸。
+
+超出 mathtext 子集的语法（`\begin{aligned}`、部分 `\mathbb`、自定义宏）会**降级成等宽原文并打印警告**，内容不会丢。整个功能可以 `--no-math` 关掉。
+
+**代码块和行内代码里的 `$` 不会被当成公式** —— 这是硬要求，shell 脚本里 `$` 太密。
+
 ## 转换效果
 
 | 元素 | 效果 | 说明 |
@@ -135,7 +153,7 @@ EndFragment:0000003014
 | 行内代码 | ✅ 等宽 + 浅底 | |
 | 代码块 | ✅ 等宽字体与内容原样保留，背景色可能丢 | `$`、`${VAR}` 等字符不做任何替换，shell 代码不会被破坏 |
 | 代码语法高亮 | ❌ 无 | OneNote 不认 CSS class，需要逐 token 内联颜色 |
-| 数学公式 | ⚠️ 降级为斜体 + 上下标的可读文本 | OneNote 不认 MathML / KaTeX |
+| 数学公式 | ✅ 本地渲染成 PNG 后嵌入 | matplotlib mathtext，无需装 LaTeX；超出子集的语法降级为原文 |
 | 本地图片 | ⚠️ 转成 `file:///` 引用，加载行为不稳定 | 未做广泛验证 |
 | 网络图片 | ❌ 大概率不下载 | 粘贴是同步的，不会等网络 |
 
@@ -241,6 +259,7 @@ python onemark.py script.sh --code
 | `_sample.md` | 覆盖各元素的测试样例 |
 | `_test_dollar.md` | 含 `$` / shell 变量的回归样例 |
 | `_test_bare_code.md` | 无围栏的 shell 代码，测 `--code` |
+| `_test_math.md` | 各类公式定界符，测渲染与代码块隔离 |
 | `_selftest.py` | 回归自检，不碰剪贴板 |
 | `sample_output.html` | 转换结果示例，可直接浏览器打开看 |
 

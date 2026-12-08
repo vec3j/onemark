@@ -24,11 +24,15 @@ if sys.platform != "win32":
     )
 
 import argparse
+import base64
 import ctypes
 import ctypes.wintypes as wt
+import html as htmllib
+import io
 import os
 import re
 import shutil
+import struct
 import subprocess
 
 # --------------------------------------------------------------------------
@@ -265,6 +269,169 @@ STYLES = {
 # 一旦被 inline 字号覆盖，就变成"大号正文"，大纲层级丢失。
 
 
+# --------------------------------------------------------------------------
+# 3.5 数学公式 -> PNG
+# --------------------------------------------------------------------------
+#
+# OneNote 不认 MathML / KaTeX，也吃不下 MathJax 排出来的 HTML，但它认 <img>。
+# 所以把公式本地渲染成 PNG，base64 内嵌进 HTML。（实测 file:/// 也能出图，
+# 但 base64 自包含：不怕缓存被清，--out 导出的文件也能单独分享。）
+#
+# 为什么要"先占位"：如果让 pandoc 先看到公式，_ 会被当强调、$ 会被当公式
+# 定界符、N_{\text{...}} 里的反斜杠也可能被动。先把公式换成 @@OM_MATH_0@@
+# 这种纯文本标记，pandoc 转完再换回 <img>。
+
+MATH_DPI = 220                 # 渲染分辨率；显示时按 96/DPI 折算成 CSS px
+# 占位符必须避开所有 Markdown 元字符：@ 是 pandoc 的引文语法，
+# $ * _ [ ] < > 各有含义。只用大写字母和数字最安全。
+MATH_PLACEHOLDER = "ONEMARKMATH%dX"
+
+_BLOCK_MATH = re.compile(r"\$\$(.+?)\$\$|\\\[(.+?)\\\]", re.S)
+_INLINE_MATH = re.compile(
+    r"(?<![\\$])\$(?!\s)([^$\n]{1,400}?)(?<!\s)\$(?!\d)"
+    r"|\\\((.+?)\\\)"
+)
+_FENCE_LINE = re.compile(r"^\s*(`{3,}|~{3,})")
+_INLINE_CODE = re.compile(r"`[^`\n]+`")
+
+
+def split_math(md):
+    """把公式抽出来换成占位符，返回 (新文本, [(占位符, tex, is_display)])。
+
+    围栏代码块（``` / ~~~）和行内代码（`x`）里的内容一律不动 ——
+    shell 代码里 $ 太密，这个坑上午刚踩过。
+    """
+    items = []
+
+    def add(tex, display):
+        ph = MATH_PLACEHOLDER % len(items)
+        items.append((ph, tex.strip(), display))
+        return ph
+
+    lines = md.split("\n")
+    in_fence = False
+    flags = []
+    for line in lines:
+        if _FENCE_LINE.match(line):
+            flags.append(True)          # 围栏标记行本身也算代码
+            in_fence = not in_fence
+        else:
+            flags.append(in_fence)
+
+    # 把连续同类的行合并成一块：代码块整块保留，文本整段处理。
+    # 必须合并 —— 否则跨行的 $$...$$ 和 \[...\] 会被行边界切断。
+    chunks = []
+    buf = []
+    cur = None
+    for line, is_code in zip(lines, flags):
+        if cur is None:
+            cur, buf = is_code, [line]
+        elif is_code == cur:
+            buf.append(line)
+        else:
+            chunks.append((cur, "\n".join(buf)))
+            cur, buf = is_code, [line]
+    if buf:
+        chunks.append((cur, "\n".join(buf)))
+
+    out = []
+    for is_code, content in chunks:
+        if is_code:
+            out.append(content)
+            continue
+
+        # 行内代码先占位，免得 `$x$` 被当公式
+        slots = []
+
+        def keep(m):
+            slots.append(m.group(0))
+            return "\x00C%d\x00" % (len(slots) - 1)
+
+        content = _INLINE_CODE.sub(keep, content)
+
+        content = _BLOCK_MATH.sub(
+            lambda m: "\n\n" + add(m.group(1) or m.group(2), True) + "\n\n",
+            content,
+        )
+        content = _INLINE_MATH.sub(
+            lambda m: add(m.group(1) or m.group(2), False),
+            content,
+        )
+
+        for i, s in enumerate(slots):
+            content = content.replace("\x00C%d\x00" % i, s)
+        out.append(content)
+
+    return "\n".join(out), items
+
+
+def render_math_png(tex):
+    """matplotlib mathtext 渲染，返回 (png_bytes, css_w, css_h) 或 None。"""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        matplotlib.rcParams["savefig.transparent"] = True
+        matplotlib.rcParams["savefig.facecolor"] = "none"
+        from matplotlib import mathtext
+    except Exception:
+        return None
+
+    buf = io.BytesIO()
+    try:
+        mathtext.math_to_image("$" + tex + "$", buf, dpi=MATH_DPI, format="png")
+    except Exception:
+        return None
+
+    data = buf.getvalue()
+    if len(data) < 24:
+        return None
+    w, h = struct.unpack(">II", data[16:24])   # PNG 的 IHDR 里就存着宽高
+    return data, w * 96.0 / MATH_DPI, h * 96.0 / MATH_DPI
+
+
+def inject_math_images(frag, items):
+    """把 HTML 里的占位符换成 <img>；渲染失败的降级成等宽原文。"""
+    if not items:
+        return frag
+
+    failed = 0
+    for ph, tex, display in items:
+        got = render_math_png(tex)
+        if not got:
+            failed += 1
+            frag = frag.replace(
+                ph,
+                '<code style="%s">%s</code>'
+                % (STYLES["code"], htmllib.escape(tex)),
+            )
+            continue
+
+        data, cw, ch = got
+        src = "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+
+        if display:
+            tag = (
+                '<div style="text-align:center;margin:8px 0;">'
+                '<img src="%s" width="%.0f" height="%.0f"></div>' % (src, cw, ch)
+            )
+            # 块级公式会被 pandoc 包成 <p>占位符</p>，整段换成 div
+            frag = re.sub(r"<p>\s*%s\s*</p>" % re.escape(ph), tag, frag, count=1)
+            frag = frag.replace(ph, tag)
+        else:
+            tag = (
+                '<img src="%s" width="%.0f" height="%.0f"'
+                ' style="vertical-align:middle;">' % (src, cw, ch)
+            )
+            frag = frag.replace(ph, tag)
+
+    if failed:
+        print(
+            "[警告] %d 个公式 mathtext 渲染失败，已保留 LaTeX 原文。" % failed,
+            file=sys.stderr,
+        )
+    return frag
+
+
 def _style_tag(tag, style):
     if not style:
         return
@@ -362,6 +529,8 @@ def main(argv=None):
     ap.add_argument("--open", action="store_true", help="用默认浏览器打开生成的 HTML 预览")
     ap.add_argument("--code", action="store_true",
                     help="把整段输入当作代码块处理(用于没有围栏的代码)")
+    ap.add_argument("--no-math", action="store_true",
+                    help="不把公式渲染成图片(默认开启，失败自动降级为 LaTeX 原文)")
     ap.add_argument("--plain", action="store_true", help="只写纯文本，不写富文本(调试用)")
     args = ap.parse_args(argv)
 
@@ -392,7 +561,13 @@ def main(argv=None):
     elif looks_like_bare_code(md):
         warn_bare_code()
 
+    math_items = []
+    if not args.no_math:
+        md, math_items = split_math(md)
+
     frag = md_to_html_fragment(md)
+    if math_items:
+        frag = inject_math_images(frag, math_items)
     frag = enrich_html(frag, base_dir)
     cf = build_cf_html(frag)
 

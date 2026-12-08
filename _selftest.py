@@ -20,6 +20,8 @@ from onemark import (
     enrich_html,
     build_cf_html,
     looks_like_bare_code,
+    split_math,
+    render_math_png,
 )
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -99,7 +101,20 @@ def main():
     check("能识别裸代码", looks_like_bare_code(md_raw))
     check("普通文档不误判", not looks_like_bare_code(md2))
 
-    print("[5] CF_HTML 头部")
+    print("[5] 公式提取")
+    md_math = io.open(os.path.join(HERE, "_test_math.md"), encoding="utf-8").read()
+    _, mitems = split_math(md_math)
+    texis = [t for _, t, _ in mitems]
+    check("提取 6 个公式", len(mitems) == 6, "got %d" % len(mitems))
+    check("代码块 $PATH 未被提取", not any("PATH" in t for t in texis))
+    check("行内代码 $x$ 未被提取", "x" not in texis)
+    check("跨行 \\[...\\] 被识别", any("N_{\\text{states}}" in t for t in texis))
+    check("跨行 $$...$$ 被识别", any("\\int" in t for t in texis))
+    check("价格 $5 未被误判", "5" not in texis)
+    got = render_math_png(r"N_{\text{states}}=2^n")
+    check("mathtext 渲染成功", got is not None and len(got[0]) > 100)
+
+    print("[6] CF_HTML 头部")
     good, why = check_cfhtml(html2)
     check("偏移量按 UTF-8 字节对齐", good, why)
 
