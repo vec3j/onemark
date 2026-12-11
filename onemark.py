@@ -281,7 +281,8 @@ STYLES = {
 # 定界符、N_{\text{...}} 里的反斜杠也可能被动。先把公式换成 @@OM_MATH_0@@
 # 这种纯文本标记，pandoc 转完再换回 <img>。
 
-MATH_DPI = 220                 # 渲染分辨率；显示时按 96/DPI 折算成 CSS px
+MATH_DPI = 220                 # 渲染分辨率
+MATH_DISPLAY_DPI = 150         # 显示折算基准：按 96 折会明显偏小，150 接近正文视觉大小
 # 占位符必须避开所有 Markdown 元字符：@ 是 pandoc 的引文语法，
 # $ * _ [ ] < > 各有含义。只用大写字母和数字最安全。
 MATH_PLACEHOLDER = "ONEMARKMATH%dX"
@@ -295,6 +296,39 @@ _FENCE_LINE = re.compile(r"^\s*(`{3,}|~{3,})")
 _INLINE_CODE = re.compile(r"`[^`\n]+`")
 
 
+# 裸 LaTeX 抢救：
+# 从渲染过的界面复制文本时，$ 定界符往往已经丢了，只剩 \begin{...} 这类命令。
+# pandoc 会把它们当 raw TeX **直接丢弃** —— 内容是凭空消失的，不是显示难看。
+# 所以先把"整行都是 LaTeX"的行包回 $$...$$，再交给公式渲染。
+
+_BARE_MATH_SAFE = re.compile(r"[0-9A-Za-z{}\[\]()_^&.,\-+*/=|:;'\"\s]*")
+
+
+def _is_bare_math_line(s):
+    s = s.strip()
+    if len(s) < 4 or "\\" not in s:
+        return False
+    if "{" not in s or "}" not in s:      # C:\Users 这类路径没有花括号，排除
+        return False
+    if re.search(r"[\u4e00-\u9fff]", s):   # 含中文的是正文，不动
+        return False
+    rest = re.sub(r"\\[A-Za-z]+", "", s)    # 去掉 \xxx 命令后只剩数学符号
+    return bool(_BARE_MATH_SAFE.fullmatch(rest))
+
+
+def heal_bare_latex(md):
+    """把整行都是裸 LaTeX 的行包成 $$...$$。"""
+    if not md:
+        return md
+    out = []
+    for line in md.split("\n"):
+        if _is_bare_math_line(line):
+            out.append("$$" + line.strip() + "$$")
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
 def split_math(md):
     """把公式抽出来换成占位符，返回 (新文本, [(占位符, tex, is_display)])。
 
@@ -305,7 +339,12 @@ def split_math(md):
 
     def add(tex, display):
         ph = MATH_PLACEHOLDER % len(items)
-        items.append((ph, tex.strip(), display))
+        tex = tex.strip()
+        # \_ 是"字面下划线"，不是下标。导出工具常把 _ 转义成 \_，
+        # 于是 \underbrace{O}_{...} 变成 \underbrace{O}\_{...}，
+        # 渲染出来就成了「字母 + 大括号 + 右边一个字面下划线」。
+        tex = tex.replace("\\_", "_")
+        items.append((ph, tex, display))
         return ph
 
     lines = md.split("\n")
@@ -340,6 +379,12 @@ def split_math(md):
             out.append(content)
             continue
 
+        # 有些导出工具会把 \( 写成 \\(，导致提取出来的公式尾部多一个反斜杠。
+        # 只在正文块里规范化，代码块不动。
+        content = (content
+                   .replace("\\\\(", "\\(").replace("\\\\)", "\\)")
+                   .replace("\\\\[", "\\[").replace("\\\\]", "\\]"))
+
         # 行内代码先占位，免得 `$x$` 被当公式
         slots = []
 
@@ -365,8 +410,8 @@ def split_math(md):
     return "\n".join(out), items
 
 
-def render_math_png(tex):
-    """matplotlib mathtext 渲染，返回 (png_bytes, css_w, css_h) 或 None。"""
+def _render_mathtext(tex):
+    """matplotlib mathtext：快（10~30ms），但只支持 LaTeX 子集。"""
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -386,7 +431,74 @@ def render_math_png(tex):
     if len(data) < 24:
         return None
     w, h = struct.unpack(">II", data[16:24])   # PNG 的 IHDR 里就存着宽高
-    return data, w * 96.0 / MATH_DPI, h * 96.0 / MATH_DPI
+    return data, w * MATH_DISPLAY_DPI / MATH_DPI, h * MATH_DISPLAY_DPI / MATH_DPI
+
+
+LATEX_TEMPLATE = (
+    "\\documentclass[12pt]{article}\n"
+    "\\usepackage{amsmath,amssymb}\n"
+    "\\pagestyle{empty}\n"
+    "\\begin{document}\n"
+    "\\begin{equation*}\n"
+    "%s\n"
+    "\\end{equation*}\n"
+    "\\end{document}\n"
+)
+
+
+def _render_latex(tex):
+    """系统 LaTeX + dvipng 兜底：慢（几百 ms 起），但 \begin{bmatrix} 这类环境它能吃。"""
+    latex = shutil.which("latex")
+    dvipng = shutil.which("dvipng")
+    if not latex or not dvipng:
+        return None
+
+    import tempfile
+
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "m.tex"), "w", encoding="utf-8") as f:
+                f.write(LATEX_TEMPLATE % tex)
+            r = subprocess.run(
+                [latex, "-interaction=nonstopmode", "-halt-on-error", "m.tex"],
+                cwd=d, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90,
+            )
+            if r.returncode != 0:
+                return None
+            dvi = os.path.join(d, "m.dvi")
+            png = os.path.join(d, "m.png")
+            if not os.path.exists(dvi):
+                return None
+            r = subprocess.run(
+                [dvipng, "-T", "tight", "-D", str(MATH_DPI),
+                 "-bg", "Transparent", "-o", png, dvi],
+                cwd=d, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90,
+            )
+            if r.returncode != 0 or not os.path.exists(png):
+                return None
+            with open(png, "rb") as f:
+                data = f.read()
+    except Exception:
+        return None
+
+    if len(data) < 24:
+        return None
+    w, h = struct.unpack(">II", data[16:24])
+    return data, w * MATH_DISPLAY_DPI / MATH_DPI, h * MATH_DISPLAY_DPI / MATH_DPI
+
+
+# 这些命令 mathtext 要么不支持、要么排版是错的（\underbrace 的下标会跑到右边），
+# 直接交给 LaTeX，不浪费一次尝试。
+_LATEX_ONLY = re.compile(r"\\(?:underbrace|overbrace|begin|end|boxed|substack)\b")
+
+
+def render_math_png(tex):
+    """默认 mathtext（快），遇到上面这些命令直接走系统 LaTeX。"""
+    if not _LATEX_ONLY.search(tex):
+        got = _render_mathtext(tex)
+        if got:
+            return got
+    return _render_latex(tex)
 
 
 def inject_math_images(frag, items):
@@ -531,6 +643,8 @@ def main(argv=None):
                     help="把整段输入当作代码块处理(用于没有围栏的代码)")
     ap.add_argument("--no-math", action="store_true",
                     help="不把公式渲染成图片(默认开启，失败自动降级为 LaTeX 原文)")
+    ap.add_argument("--no-heal", action="store_true",
+                    help="不抢救裸 LaTeX 行(默认开启，避免被 pandoc 当 raw TeX 丢弃)")
     ap.add_argument("--plain", action="store_true", help="只写纯文本，不写富文本(调试用)")
     args = ap.parse_args(argv)
 
@@ -560,6 +674,13 @@ def main(argv=None):
         md = "```\n" + md.strip("\n") + "\n```\n"
     elif looks_like_bare_code(md):
         warn_bare_code()
+
+    # 有些导出工具会把空格写成 HTML 实体，还原成普通空格
+    md = md.replace("&#x20;", " ").replace("&nbsp;", " ")
+
+    # 裸 LaTeX 抢救必须在提取公式之前：从渲染过的界面复制时 $ 已丢
+    if not args.no_heal:
+        md = heal_bare_latex(md)
 
     math_items = []
     if not args.no_math:
