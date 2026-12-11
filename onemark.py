@@ -544,6 +544,19 @@ def inject_math_images(frag, items):
     return frag
 
 
+# 反斜杠丢失的 LaTeX 无法恢复：\in 变 in、\times 变 times、\mathbb{R} 变 mathbb{R，
+# 既分不清哪些是命令，也定不了公式边界。硬猜会改坏正文里的英文单词。
+# 能做的只有认出来并告诉你。
+_BROKEN_MARKERS = ("mathbb{", "mathrm{", "mathcal{", "begin{", "end{", "frac{", "quad")
+
+
+def scan_broken_latex(frag):
+    """统计正文里疑似丢了反斜杠的 LaTeX 命令（代码块内不算）。"""
+    t = re.sub(r"<pre.*?</pre>", "", frag, flags=re.S)
+    t = re.sub(r"<[^>]+>", "", t)
+    return sum(t.count(k) for k in _BROKEN_MARKERS)
+
+
 def _style_tag(tag, style):
     if not style:
         return
@@ -690,6 +703,15 @@ def main(argv=None):
     if math_items:
         frag = inject_math_images(frag, math_items)
     frag = enrich_html(frag, base_dir)
+
+    broken = scan_broken_latex(frag)
+    if broken:
+        print(
+            "[警告] 输出里有 %d 处疑似丢了反斜杠的 LaTeX（如 mathbb{ / times / begin{）。\n"
+            "       这类文本已经无法可靠恢复 —— 请用「复制 Markdown」重新获取原文，\n"
+            "       那种方式能保住 $ 和 \\，公式才会真的变成图。" % broken,
+            file=sys.stderr,
+        )
     cf = build_cf_html(frag)
 
     if args.out:
