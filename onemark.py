@@ -659,6 +659,8 @@ def main(argv=None):
     ap.add_argument("--no-heal", action="store_true",
                     help="不抢救裸 LaTeX 行(默认开启，避免被 pandoc 当 raw TeX 丢弃)")
     ap.add_argument("--plain", action="store_true", help="只写纯文本，不写富文本(调试用)")
+    ap.add_argument("--debug", action="store_true",
+                    help="打印识别到的公式清单和渲染结果，不改变输出")
     args = ap.parse_args(argv)
 
     base_dir = ""
@@ -712,6 +714,18 @@ def main(argv=None):
             "       那种方式能保住 $ 和 \\，公式才会真的变成图。" % broken,
             file=sys.stderr,
         )
+
+    if args.debug:
+        print("[debug] 输入 %d 字符，识别到 %d 个公式" % (len(raw_md), len(math_items)),
+              file=sys.stderr)
+        for _, tex, display in math_items:
+            got = render_math_png(tex)
+            print("  %-4s %-46s -> %s"
+                  % ("块级" if display else "行内", tex[:46], "图" if got else "降级"),
+                  file=sys.stderr)
+        if not math_items:
+            print("  (没有识别到任何公式：检查输入里是否还有 $...$ 或 \\[...\\])",
+                  file=sys.stderr)
     cf = build_cf_html(frag)
 
     if args.out:
