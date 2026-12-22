@@ -22,6 +22,7 @@ from onemark import (
     looks_like_bare_code,
     split_math,
     render_math_png,
+    _is_bare_math_line,
 )
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -114,7 +115,13 @@ def main():
     got = render_math_png(r"N_{\text{states}}=2^n")
     check("mathtext 渲染成功", got is not None and len(got[0]) > 100)
 
-    print("[6] CF_HTML 头部")
+    print("[6] 中文公式")
+    check("\text{中文} 的行算裸公式",
+          _is_bare_math_line(r"\boxed{ \text{读取} \rightarrow \text{时间对齐} }"))
+    got = render_math_png(r"\boxed{ \text{读取} \rightarrow \text{时间对齐} }")
+    check("中文公式走 xelatex 出图", got is not None and len(got[0]) > 200)
+
+    print("[7] CF_HTML 头部")
     good, why = check_cfhtml(html2)
     check("偏移量按 UTF-8 字节对齐", good, why)
 

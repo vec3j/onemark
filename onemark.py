@@ -310,9 +310,11 @@ def _is_bare_math_line(s):
         return False
     if "{" not in s or "}" not in s:      # C:\Users 这类路径没有花括号，排除
         return False
-    if re.search(r"[\u4e00-\u9fff]", s):   # 含中文的是正文，不动
+    # \text{中文} 里的中文不算"正文"：把 \text{...} 整段抠掉再看
+    probe = re.sub(r"\\text\{[^{}]*\}", "", s)
+    if re.search(r"[\u4e00-\u9fff]", probe):
         return False
-    rest = re.sub(r"\\[A-Za-z]+", "", s)    # 去掉 \xxx 命令后只剩数学符号
+    rest = re.sub(r"\\[A-Za-z]+", "", probe)   # 去掉 \xxx 命令后只剩数学符号
     return bool(_BARE_MATH_SAFE.fullmatch(rest))
 
 
@@ -492,8 +494,60 @@ def _render_latex(tex):
 _LATEX_ONLY = re.compile(r"\\(?:underbrace|overbrace|begin|end|boxed|substack)\b")
 
 
+_CJK = re.compile(r"[\u4e00-\u9fff]")
+
+LATEX_CJK_TEMPLATE = (
+    "\\documentclass[border=3pt]{standalone}\n"
+    "\\usepackage[fontset=windows]{ctex}\n"
+    "\\usepackage{amsmath,amssymb}\n"
+    "\\begin{document}\n"
+    "$\\displaystyle %s$\n"
+    "\\end{document}\n"
+)
+
+
+def _render_latex_cjk(tex):
+    """含中文的公式：xelatex + ctex 编译，再用 PyMuPDF 转透明 PNG。"""
+    xelatex = shutil.which("xelatex")
+    if not xelatex:
+        return None
+    try:
+        import fitz
+    except Exception:
+        return None
+
+    import tempfile
+
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "m.tex"), "w", encoding="utf-8") as f:
+                f.write(LATEX_CJK_TEMPLATE % tex)
+            r = subprocess.run(
+                [xelatex, "-interaction=nonstopmode", "-halt-on-error", "m.tex"],
+                cwd=d, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300,
+            )
+            pdf = os.path.join(d, "m.pdf")
+            if r.returncode != 0 or not os.path.exists(pdf):
+                return None
+            doc = fitz.open(pdf)
+            try:
+                pix = doc[0].get_pixmap(dpi=MATH_DPI, alpha=True)
+                data = pix.tobytes("png")
+            finally:
+                doc.close()
+    except Exception:
+        return None
+
+    if len(data) < 24:
+        return None
+    w, h = struct.unpack(">II", data[16:24])
+    return data, w * MATH_DISPLAY_DPI / MATH_DPI, h * MATH_DISPLAY_DPI / MATH_DPI
+
+
 def render_math_png(tex):
-    """默认 mathtext（快），遇到上面这些命令直接走系统 LaTeX。"""
+    """中文走 xelatex；其中带环境/大括号命令的走 pdflatex；其余先试 mathtext。"""
+    if _CJK.search(tex):
+        return _render_latex_cjk(tex)
     if not _LATEX_ONLY.search(tex):
         got = _render_mathtext(tex)
         if got:
