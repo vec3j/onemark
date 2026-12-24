@@ -168,10 +168,11 @@ def build_cf_html(fragment: str) -> str:
 # --------------------------------------------------------------------------
 PANDOC_INPUT = (
     "markdown"
+    "-smart"
     "+pipe_tables+task_lists+tex_math_dollars+definition_lists"
     "+footnotes+strikeout+autolink_bare_uris"
-    # 不加 smart：它会把 " 变成弯引号 “ ”，把 -- 变成 en-dash。
-    # 对正文没好处，对代码是纯破坏。
+    # -smart：pandoc 的 markdown 方言默认就开 smart（" → “”、-- → –），
+    # 只写 markdown 是不够的，必须显式 -smart 才能留住直引号。
 )
 
 
@@ -400,6 +401,108 @@ def convert_tsv_tables(md):
             out.append("")
         i = j
 
+    return "\n".join(out)
+
+
+_LANG_TAGS = {"python", "bash", "shell", "sh", "sql", "json", "yaml", "yml",
+              "text", "java", "c", "cpp", "js", "javascript", "html", "css",
+              "r", "matlab", "go", "rust"}
+_SENT_PUNCT = "。，；：？！、,;:?!"
+
+
+def _is_label_line(s):
+    """形如「转换对象」「为什么转换」「Python 实现」的短标签行。"""
+    if not (2 <= len(s) <= 16):
+        return False
+    if any(p in s for p in _SENT_PUNCT):
+        return False
+    if s.startswith(("-", "*", "#", "|", ">", "`")):
+        return False
+    if re.match(r"^\d+[.)]\s", s):
+        return False
+    return True
+
+
+def _looks_like_code(s):
+    s = s.strip()
+    if not s:
+        return False
+    if s.startswith("#"):
+        return True
+    if re.search(r"[\u4e00-\u9fff]", s):
+        return False
+    return bool(re.search(r"[=()\[\]{}_.]", s))
+
+
+def recover_plain_structure(md):
+    """从渲染后复制的纯文本里恢复基本结构：
+    - 单独成行的短标签（转换对象 / 为什么转换）-> ### 标题
+    - 语言标记行（python / bash）后面的连续代码行 -> ``` 代码块
+    - 编号小节（2. xxx）-> ### 标题
+    """
+    if not md:
+        return md
+    lines = md.split("\n")
+    out = []
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        s = raw.strip()
+
+        # 1) 语言标记 + 连续代码行
+        if s.lower() in _LANG_TAGS:
+            j = i + 1
+            code = []
+            while j < len(lines):
+                if not lines[j].strip():
+                    # 代码块内的空行：后面一行还是代码就继续
+                    k = j + 1
+                    while k < len(lines) and not lines[k].strip():
+                        k += 1
+                    if k < len(lines) and _looks_like_code(lines[k]):
+                        code.extend(lines[j:k])
+                        j = k
+                        continue
+                    break
+                nxt = lines[j].strip()
+                if nxt.lower() in _LANG_TAGS:
+                    break
+                if _is_label_line(nxt) and not any(c in nxt for c in "=()[]{}_"):
+                    break
+                if not _looks_like_code(nxt):
+                    break
+                code.append(lines[j])
+                j += 1
+            if code:
+                out.append("")
+                out.append("```" + s.lower())
+                out.extend(code)
+                out.append("```")
+                out.append("")
+                i = j
+                continue
+
+        # 2) 编号小节（下一行是空行/短标签时才算标题，避免误伤普通编号列表）
+        m = re.match(r"^(\d+)\.\s+(.{2,40})$", s)
+        if m and not s.endswith(("。", "，")):
+            nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+            if nxt == "" or _is_label_line(nxt) or nxt.startswith("#"):
+                out.append("")
+                out.append("### " + s)
+                out.append("")
+                i += 1
+                continue
+
+        # 3) 短标签
+        if _is_label_line(s):
+            out.append("")
+            out.append("### " + s)
+            out.append("")
+            i += 1
+            continue
+
+        out.append(raw)
+        i += 1
     return "\n".join(out)
 
 
@@ -826,6 +929,9 @@ def main(argv=None):
 
     # Tab 分隔的表格 -> pipe table（pandoc 只认 | 表格）
     md = convert_tsv_tables(md)
+
+    # 从渲染后复制的纯文本里恢复标题 / 代码块
+    md = recover_plain_structure(md)
 
     # 裸 LaTeX 抢救必须在提取公式之前：从渲染过的界面复制时 $ 已丢
     if not args.no_heal:
