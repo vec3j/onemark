@@ -343,6 +343,66 @@ def heal_bare_latex(md):
     return "\n".join(out)
 
 
+def convert_tsv_tables(md):
+    """把连续的 Tab 分隔行（从 Excel / 网页表格复制来的常见形态）转成 pipe table。
+
+    pandoc 只认 | 开头的 pipe table，纯 TSV 会被当成普通段落、几行合并成一行。
+    """
+    if not md or "\t" not in md:
+        return md
+
+    lines = md.split("\n")
+    out = []
+    i = 0
+    in_fence = False
+    while i < len(lines):
+        line = lines[i]
+        if re.match(r"^\s*(`{3,}|~{3,})", line):
+            in_fence = not in_fence
+            out.append(line)
+            i += 1
+            continue
+        if in_fence or "\t" not in line:
+            out.append(line)
+            i += 1
+            continue
+
+        # 收集连续的 Tab 行
+        j = i
+        block = []
+        while j < len(lines) and lines[j].strip() and "\t" in lines[j]:
+            block.append(lines[j])
+            j += 1
+
+        ncols = len(block[0].split("\t"))
+        ok = (
+            len(block) >= 2
+            and ncols >= 2
+            and all(len(b.split("\t")) == ncols for b in block)
+        )
+        if not ok:
+            out.append(line)
+            i += 1
+            continue
+
+        def cell(c):
+            return c.strip().replace("|", "\\|")
+
+        # pipe table 前面必须是空行，否则会被上一段吞掉
+        if out and out[-1].strip():
+            out.append("")
+        header = [cell(c) for c in block[0].split("\t")]
+        out.append("| " + " | ".join(header) + " |")
+        out.append("|" + "|".join(["---"] * ncols) + "|")
+        for b in block[1:]:
+            out.append("| " + " | ".join(cell(c) for c in b.split("\t")) + " |")
+        if j < len(lines) and lines[j].strip():
+            out.append("")
+        i = j
+
+    return "\n".join(out)
+
+
 def split_math(md):
     """把公式抽出来换成占位符，返回 (新文本, [(占位符, tex, is_display)])。
 
@@ -763,6 +823,9 @@ def main(argv=None):
 
     # 有些导出工具会把空格写成 HTML 实体，还原成普通空格
     md = md.replace("&#x20;", " ").replace("&nbsp;", " ")
+
+    # Tab 分隔的表格 -> pipe table（pandoc 只认 | 表格）
+    md = convert_tsv_tables(md)
 
     # 裸 LaTeX 抢救必须在提取公式之前：从渲染过的界面复制时 $ 已丢
     if not args.no_heal:

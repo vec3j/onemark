@@ -23,6 +23,7 @@ from onemark import (
     split_math,
     render_math_png,
     _is_bare_math_line,
+    convert_tsv_tables,
 )
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -121,7 +122,13 @@ def main():
     got = render_math_png(r"\boxed{ \text{读取} \rightarrow \text{时间对齐} }")
     check("中文公式走 xelatex 出图", got is not None and len(got[0]) > 200)
 
-    print("[7] CF_HTML 头部")
+    print("[7] TSV 表格")
+    tsv = "时间\twind\n00:00\t5\n00:10\t6\n"
+    conv = convert_tsv_tables(tsv)
+    check("Tab 行转成 pipe table", "| 时间 | wind |" in conv and "| 00:00 | 5 |" in conv)
+    check("表格前后补空行", conv.strip().startswith("| ") and conv.strip().endswith(" |"))
+
+    print("[8] CF_HTML 头部")
     good, why = check_cfhtml(html2)
     check("偏移量按 UTF-8 字节对齐", good, why)
 
