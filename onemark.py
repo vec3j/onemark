@@ -319,13 +319,25 @@ def _is_bare_math_line(s):
 
 
 def heal_bare_latex(md):
-    """把整行都是裸 LaTeX 的行包成 $$...$$。"""
+    """把整行都是裸 LaTeX 的行包成 $$...$$。已处在 \\[...\\] 块内的行不动。"""
     if not md:
         return md
     out = []
+    in_bracket = False
     for line in md.split("\n"):
+        s = line.strip()
+        # \[ 单独一行、或 \[ formula \] 同行
+        if "\\[" in s and "\\]" not in s:
+            in_bracket = True
+            out.append(line)
+            continue
+        if in_bracket:
+            out.append(line)
+            if "\\]" in s:
+                in_bracket = False
+            continue
         if _is_bare_math_line(line):
-            out.append("$$" + line.strip() + "$$")
+            out.append("$$" + s + "$$")
         else:
             out.append(line)
     return "\n".join(out)
@@ -346,6 +358,9 @@ def split_math(md):
         # 于是 \underbrace{O}_{...} 变成 \underbrace{O}\_{...}，
         # 渲染出来就成了「字母 + 大括号 + 右边一个字面下划线」。
         tex = tex.replace("\\_", "_")
+        # 防御：如果公式里层被多包了 $ 或 $$（heal 误伤时会出现），剥掉
+        while len(tex) > 2 and tex.startswith("$") and tex.endswith("$"):
+            tex = tex.strip("$").strip()
         items.append((ph, tex, display))
         return ph
 
@@ -605,8 +620,10 @@ _BROKEN_MARKERS = ("mathbb{", "mathrm{", "mathcal{", "begin{", "end{", "frac{", 
 
 
 def scan_broken_latex(frag):
-    """统计正文里疑似丢了反斜杠的 LaTeX 命令（代码块内不算）。"""
+    """统计正文里疑似丢了反斜杠的 LaTeX 命令（代码块与正常公式区内不算）。"""
     t = re.sub(r"<pre.*?</pre>", "", frag, flags=re.S)
+    t = re.sub(r'<span class="math[^"]*">.*?</span>', "", t, flags=re.S)
+    t = re.sub(r"<math.*?</math>", "", t, flags=re.S)
     t = re.sub(r"<[^>]+>", "", t)
     return sum(t.count(k) for k in _BROKEN_MARKERS)
 
