@@ -297,11 +297,22 @@ _FENCE_LINE = re.compile(r"^\s*(`{3,}|~{3,})")
 _INLINE_CODE = re.compile(r"`[^`\n]+`")
 
 
-# 裸 LaTeX 抢救：
-# 从渲染过的界面复制文本时，$ 定界符往往已经丢了，只剩 \begin{...} 这类命令。
-# pandoc 会把它们当 raw TeX **直接丢弃** —— 内容是凭空消失的，不是显示难看。
-# 所以先把"整行都是 LaTeX"的行包回 $$...$$，再交给公式渲染。
+# --------------------------------------------------------------------------
+# 预处理：一个状态机统一处理「从渲染页面复制来的纯文本」
+# --------------------------------------------------------------------------
+#
+# 以前这里是四个互相独立的按行扫描（TSV 表格 / 分隔线补空行 / 标签恢复 / 裸 LaTeX）。
+# 它们各自不知道对方在干什么，于是轮流打架：
+#   - heal 不知道 $$ 块      → 块内的行被再包一层 $$，公式变空
+#   - 标签判定不知道 \[      → \[ 被当成标题
+#   - 分隔线不知道后面还有行 → --- 变成 simple table / setext 标题
+# 现在合并成一次扫描：先判断当前行属于哪个「块」（``` 围栏 / $$ 公式 / \[ 公式），
+# 块内原样放行，块外才做恢复（TSV 表格 / 分隔线 / 引用 / 标签 / 裸 LaTeX）。
 
+_LANG_TAGS = {"python", "bash", "shell", "sh", "sql", "json", "yaml", "yml",
+              "text", "java", "c", "cpp", "js", "javascript", "html", "css",
+              "r", "matlab", "go", "rust"}
+_SENT_PUNCT = "。，；：？！、,;:?!"
 _BARE_MATH_SAFE = re.compile(r"[0-9A-Za-z{}\[\]()_^&.,\-+*/=|:;'\"\s]*")
 
 
@@ -317,106 +328,6 @@ def _is_bare_math_line(s):
         return False
     rest = re.sub(r"\\[A-Za-z]+", "", probe)   # 去掉 \xxx 命令后只剩数学符号
     return bool(_BARE_MATH_SAFE.fullmatch(rest))
-
-
-def heal_bare_latex(md):
-    """把整行都是裸 LaTeX 的行包成 $$...$$。已处在 \\[...\\] 块内的行不动。"""
-    if not md:
-        return md
-    out = []
-    in_bracket = False
-    in_dollars = False
-    for line in md.split("\n"):
-        s = line.strip()
-        # $$ 独占一行：开/关一个块级公式
-        if s == "$$":
-            in_dollars = not in_dollars
-            out.append(line)
-            continue
-        if in_dollars:
-            out.append(line)
-            continue
-        # \[ 单独一行、或 \[ formula \] 同行
-        if "\\[" in s and "\\]" not in s:
-            in_bracket = True
-            out.append(line)
-            continue
-        if in_bracket:
-            out.append(line)
-            if "\\]" in s:
-                in_bracket = False
-            continue
-        if _is_bare_math_line(line):
-            out.append("$$" + s + "$$")
-        else:
-            out.append(line)
-    return "\n".join(out)
-
-
-def convert_tsv_tables(md):
-    """把连续的 Tab 分隔行（从 Excel / 网页表格复制来的常见形态）转成 pipe table。
-
-    pandoc 只认 | 开头的 pipe table，纯 TSV 会被当成普通段落、几行合并成一行。
-    """
-    if not md or "\t" not in md:
-        return md
-
-    lines = md.split("\n")
-    out = []
-    i = 0
-    in_fence = False
-    while i < len(lines):
-        line = lines[i]
-        if re.match(r"^\s*(`{3,}|~{3,})", line):
-            in_fence = not in_fence
-            out.append(line)
-            i += 1
-            continue
-        if in_fence or "\t" not in line:
-            out.append(line)
-            i += 1
-            continue
-
-        # 收集连续的 Tab 行
-        j = i
-        block = []
-        while j < len(lines) and lines[j].strip() and "\t" in lines[j]:
-            block.append(lines[j])
-            j += 1
-
-        ncols = len(block[0].split("\t"))
-        ok = (
-            len(block) >= 2
-            and ncols >= 2
-            and all(len(b.split("\t")) == ncols for b in block)
-        )
-        if not ok:
-            out.append(line)
-            i += 1
-            continue
-
-        def cell(c):
-            return c.strip().replace("|", "\\|")
-
-        # pipe table 前面必须是空行，否则会被上一段吞掉
-        if out and out[-1].strip():
-            out.append("")
-        header = [cell(c) for c in block[0].split("\t")]
-        out.append("| " + " | ".join(header) + " |")
-        out.append("|" + "|".join(["---"] * ncols) + "|")
-        for b in block[1:]:
-            out.append("| " + " | ".join(cell(c) for c in b.split("\t")) + " |")
-        if j < len(lines) and lines[j].strip():
-            out.append("")
-        i = j
-
-    return "\n".join(out)
-
-
-_LANG_TAGS = {"python", "bash", "shell", "sh", "sql", "json", "yaml", "yml",
-              "text", "java", "c", "cpp", "js", "javascript", "html", "css",
-              "r", "matlab", "go", "rust"}
-_SENT_PUNCT = "。，；：？！、,;:?!"
 
 
 def _is_label_line(s):
@@ -446,73 +357,123 @@ def _looks_like_code(s):
     return bool(re.search(r"[=()\[\]{}_.]", s))
 
 
-def normalize_rules(md):
-    """单独的 --- / *** / ___ 前后都补空行。
+def _collect_code_block(lines, i):
+    """i 是语言标记行（python/bash...）；返回 (code_lines, next_index)。"""
+    j = i + 1
+    code = []
+    n = len(lines)
+    while j < n:
+        if not lines[j].strip():
+            k = j + 1
+            while k < n and not lines[k].strip():
+                k += 1
+            if k < n and _looks_like_code(lines[k]):
+                code.extend(lines[j:k])
+                j = k
+                continue
+            break
+        nxt = lines[j].strip()
+        if nxt.lower() in _LANG_TAGS:
+            break
+        if _is_label_line(nxt) and not any(c in nxt for c in "=()[]{}_"):
+            break
+        if not _looks_like_code(nxt):
+            break
+        code.append(lines[j])
+        j += 1
+    return code, j
 
-    - 前面没空行：pandoc 当 setext 标题下划线，把上一行吃成 H2
-    - 后面没空行：pandoc 的 simple table 会把上一段当表头、下一行当表格数据
+
+def _collect_tsv_block(lines, i):
+    """i 行含 Tab；返回 (rows, next_index) 或 (None, i)。"""
+    j = i
+    block = []
+    n = len(lines)
+    while j < n and lines[j].strip() and "\t" in lines[j]:
+        block.append(lines[j])
+        j += 1
+    if len(block) < 2:
+        return None, i
+    ncols = len(block[0].split("\t"))
+    if ncols < 2 or any(len(b.split("\t")) != ncols for b in block):
+        return None, i
+    return block, j
+
+
+def preprocess_markdown(md, heal=True):
+    """统一预处理。返回处理后的 Markdown 文本。
+
+    顺序即优先级：块识别（围栏 / $$ / \\[）优先，其次才做各种"恢复"。
     """
     if not md:
         return md
-    lines = md.split("\n")
-    out = []
-    for idx, line in enumerate(lines):
-        if line.strip() in ("---", "***", "___"):
-            if out and out[-1].strip():
-                out.append("")
-            out.append(line)
-            nxt = lines[idx + 1] if idx + 1 < len(lines) else ""
-            if nxt.strip():
-                out.append("")
-            continue
-        # 引用块前必须有空行，否则 ">" 被当成普通文字
-        if line.lstrip().startswith(">") and out and out[-1].strip() and not out[-1].lstrip().startswith(">"):
-            out.append("")
-        out.append(line)
-    return "\n".join(out)
 
+    md = md.replace("&#x20;", " ").replace("&nbsp;", " ")
 
-def recover_plain_structure(md):
-    """从渲染后复制的纯文本里恢复基本结构：
-    - 单独成行的短标签（转换对象 / 为什么转换）-> ### 标题
-    - 语言标记行（python / bash）后面的连续代码行 -> ``` 代码块
-    - 编号小节（2. xxx）-> ### 标题
-    """
-    if not md:
-        return md
     lines = md.split("\n")
+    n = len(lines)
     out = []
+    mode = "normal"          # normal | fence | dollar | bracket
     i = 0
-    while i < len(lines):
+
+    def pad():
+        if out and out[-1].strip():
+            out.append("")
+
+    while i < n:
         raw = lines[i]
         s = raw.strip()
 
-        # 1) 语言标记 + 连续代码行
+        # ---------------- 块内：原样放行，只等闭合 ----------------
+        if mode == "fence":
+            out.append(raw)
+            if re.match(r"^\s*(`{3,}|~{3,})", raw):
+                mode = "normal"
+            i += 1
+            continue
+        if mode == "dollar":
+            out.append(raw)
+            if s == "$$":
+                mode = "normal"
+            i += 1
+            continue
+        if mode == "bracket":
+            out.append(raw)
+            if "\\]" in s:
+                mode = "normal"
+            i += 1
+            continue
+
+        # ---------------- 块外 ----------------
+        # 1) 围栏代码
+        if re.match(r"^\s*(`{3,}|~{3,})", raw):
+            pad()
+            out.append(raw)
+            mode = "fence"
+            i += 1
+            continue
+
+        # 2) $$ 独占一行
+        if s == "$$":
+            pad()
+            out.append(raw)
+            mode = "dollar"
+            i += 1
+            continue
+
+        # 3) \[ 开块
+        if "\\[" in s and "\\]" not in s:
+            pad()
+            out.append(raw)
+            mode = "bracket"
+            i += 1
+            continue
+
+        # 4) 语言标记 + 代码行 → 恢复成围栏
         if s.lower() in _LANG_TAGS:
-            j = i + 1
-            code = []
-            while j < len(lines):
-                if not lines[j].strip():
-                    # 代码块内的空行：后面一行还是代码就继续
-                    k = j + 1
-                    while k < len(lines) and not lines[k].strip():
-                        k += 1
-                    if k < len(lines) and _looks_like_code(lines[k]):
-                        code.extend(lines[j:k])
-                        j = k
-                        continue
-                    break
-                nxt = lines[j].strip()
-                if nxt.lower() in _LANG_TAGS:
-                    break
-                if _is_label_line(nxt) and not any(c in nxt for c in "=()[]{}_"):
-                    break
-                if not _looks_like_code(nxt):
-                    break
-                code.append(lines[j])
-                j += 1
+            code, j = _collect_code_block(lines, i)
             if code:
-                out.append("")
+                pad()
                 out.append("```" + s.lower())
                 out.extend(code)
                 out.append("```")
@@ -520,27 +481,68 @@ def recover_plain_structure(md):
                 i = j
                 continue
 
-        # 2) 编号小节（下一行是空行/短标签时才算标题，避免误伤普通编号列表）
+        # 5) Tab 分隔表格 → pipe table
+        if "\t" in raw:
+            block, j = _collect_tsv_block(lines, i)
+            if block:
+                ncols = len(block[0].split("\t"))
+                pad()
+                out.append("| " + " | ".join(c.strip().replace("|", "\\|")
+                                             for c in block[0].split("\t")) + " |")
+                out.append("|" + "|".join(["---"] * ncols) + "|")
+                for b in block[1:]:
+                    out.append("| " + " | ".join(c.strip().replace("|", "\\|")
+                                                 for c in b.split("\t")) + " |")
+                out.append("")
+                i = j
+                continue
+
+        # 6) 分隔线：前后都补空行（否则 setext 标题 / simple table）
+        if s in ("---", "***", "___"):
+            pad()
+            out.append(s)
+            out.append("")
+            i += 1
+            continue
+
+        # 7) 引用块：前面补空行（否则 > 是普通文字）
+        if s.startswith(">"):
+            if out and out[-1].strip() and not out[-1].lstrip().startswith(">"):
+                out.append("")
+            out.append(raw)
+            i += 1
+            continue
+
+        # 8) 编号小节标题
         m = re.match(r"^(\d+)\.\s+(.{2,40})$", s)
         if m and not s.endswith(("。", "，")):
-            nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+            nxt = lines[i + 1].strip() if i + 1 < n else ""
             if nxt == "" or _is_label_line(nxt) or nxt.startswith("#"):
-                out.append("")
+                pad()
                 out.append("### " + s)
                 out.append("")
                 i += 1
                 continue
 
-        # 3) 短标签
+        # 9) 短标签 → 标题
         if _is_label_line(s):
-            out.append("")
+            pad()
             out.append("### " + s)
+            out.append("")
+            i += 1
+            continue
+
+        # 10) 裸 LaTeX 行 → $$...$$
+        if heal and _is_bare_math_line(raw):
+            pad()
+            out.append("$$" + s + "$$")
             out.append("")
             i += 1
             continue
 
         out.append(raw)
         i += 1
+
     return "\n".join(out)
 
 
@@ -962,21 +964,8 @@ def main(argv=None):
     elif looks_like_bare_code(md):
         warn_bare_code()
 
-    # 有些导出工具会把空格写成 HTML 实体，还原成普通空格
-    md = md.replace("&#x20;", " ").replace("&nbsp;", " ")
-
-    # Tab 分隔的表格 -> pipe table（pandoc 只认 | 表格）
-    md = convert_tsv_tables(md)
-
-    # 分隔线前补空行（否则 --- 会变成 setext 标题）
-    md = normalize_rules(md)
-
-    # 从渲染后复制的纯文本里恢复标题 / 代码块
-    md = recover_plain_structure(md)
-
-    # 裸 LaTeX 抢救必须在提取公式之前：从渲染过的界面复制时 $ 已丢
-    if not args.no_heal:
-        md = heal_bare_latex(md)
+    # 统一预处理：一次扫描识别 代码围栏 / 公式块 / TSV 表格 / 引用 / 分隔线
+    md = preprocess_markdown(md, heal=not args.no_heal)
 
     math_items = []
     if not args.no_math:
