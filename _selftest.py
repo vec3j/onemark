@@ -24,6 +24,7 @@ from onemark import (
     render_math_png,
     _is_bare_math_line,
     convert_tsv_tables,
+    _is_label_line,
 )
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -128,7 +129,11 @@ def main():
     check("Tab 行转成 pipe table", "| 时间 | wind |" in conv and "| 00:00 | 5 |" in conv)
     check("表格前后补空行", conv.strip().startswith("| ") and conv.strip().endswith(" |"))
 
-    print("[8] CF_HTML 头部")
+    print("[8] 标签判定")
+    check("\\[ 不是标签", not _is_label_line("\\[") and not _is_label_line("\\]"))
+    check("转换对象 是标签", _is_label_line("转换对象"))
+
+    print("[9] CF_HTML 头部")
     good, why = check_cfhtml(html2)
     check("偏移量按 UTF-8 字节对齐", good, why)
 

@@ -420,6 +420,9 @@ def _is_label_line(s):
         return False
     if re.match(r"^\d+[.)]\s", s):
         return False
+    # 只允许汉字、字母、数字、空格：排除 \[ \] $ { } = ( ) 这类符号行
+    if not re.fullmatch(r"[A-Za-z0-9\u4e00-\u9fff ]{2,16}", s):
+        return False
     return True
 
 
