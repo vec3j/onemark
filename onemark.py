@@ -325,8 +325,17 @@ def heal_bare_latex(md):
         return md
     out = []
     in_bracket = False
+    in_dollars = False
     for line in md.split("\n"):
         s = line.strip()
+        # $$ 独占一行：开/关一个块级公式
+        if s == "$$":
+            in_dollars = not in_dollars
+            out.append(line)
+            continue
+        if in_dollars:
+            out.append(line)
+            continue
         # \[ 单独一行、或 \[ formula \] 同行
         if "\\[" in s and "\\]" not in s:
             in_bracket = True
@@ -435,6 +444,32 @@ def _looks_like_code(s):
     if re.search(r"[\u4e00-\u9fff]", s):
         return False
     return bool(re.search(r"[=()\[\]{}_.]", s))
+
+
+def normalize_rules(md):
+    """单独的 --- / *** / ___ 前后都补空行。
+
+    - 前面没空行：pandoc 当 setext 标题下划线，把上一行吃成 H2
+    - 后面没空行：pandoc 的 simple table 会把上一段当表头、下一行当表格数据
+    """
+    if not md:
+        return md
+    lines = md.split("\n")
+    out = []
+    for idx, line in enumerate(lines):
+        if line.strip() in ("---", "***", "___"):
+            if out and out[-1].strip():
+                out.append("")
+            out.append(line)
+            nxt = lines[idx + 1] if idx + 1 < len(lines) else ""
+            if nxt.strip():
+                out.append("")
+            continue
+        # 引用块前必须有空行，否则 ">" 被当成普通文字
+        if line.lstrip().startswith(">") and out and out[-1].strip() and not out[-1].lstrip().startswith(">"):
+            out.append("")
+        out.append(line)
+    return "\n".join(out)
 
 
 def recover_plain_structure(md):
@@ -932,6 +967,9 @@ def main(argv=None):
 
     # Tab 分隔的表格 -> pipe table（pandoc 只认 | 表格）
     md = convert_tsv_tables(md)
+
+    # 分隔线前补空行（否则 --- 会变成 setext 标题）
+    md = normalize_rules(md)
 
     # 从渲染后复制的纯文本里恢复标题 / 代码块
     md = recover_plain_structure(md)

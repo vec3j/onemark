@@ -25,6 +25,7 @@ from onemark import (
     _is_bare_math_line,
     convert_tsv_tables,
     _is_label_line,
+    heal_bare_latex,
 )
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -132,6 +133,9 @@ def main():
     print("[8] 标签判定")
     check("\\[ 不是标签", not _is_label_line("\\[") and not _is_label_line("\\]"))
     check("转换对象 是标签", _is_label_line("转换对象"))
+
+    t = heal_bare_latex("$$\nx=1\n$$\n")
+    check("$$ 块内不重复嵌套", t.count("$$") == 2)
 
     print("[9] CF_HTML 头部")
     good, why = check_cfhtml(html2)
